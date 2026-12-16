@@ -269,6 +269,7 @@ REALIGN_STACK void x264_picture_init( x264_picture_t *pic )
     pic->i_type = X264_TYPE_AUTO;
     pic->i_qpplus1 = X264_QP_AUTO;
     pic->i_pic_struct = PIC_STRUCT_AUTO;
+    pic->i_frame_field_order = X264_CODING_TYPE_AUTO;
 }
 
 /****************************************************************************

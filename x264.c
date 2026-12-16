@@ -1875,6 +1875,7 @@ static int parse_psfile( cli_opt_t *opt, x264_picture_t *pic, int i_frame )
         if( ret == 3 && b_valid_pic_struct && ffo >= 0 && ffo <= 2)
         {
             pic->i_pic_struct = ps;
+            pic->i_frame_field_order = ffo;
             return ffo;
         }
         if (!b_valid_pic_struct)
@@ -2028,7 +2029,7 @@ static int encode( x264_param_t *param, cli_opt_t *opt )
     double  pulldown_pts = 0;
     int     retval = 0;
     int     i_field_frame_encoding = 0;
-    int     i_active_field_order = param->b_interlaced ? 1 + param->b_tff : 0;
+    int     i_active_field_order = param->b_interlaced ? (param->b_tff ? X264_TFF : X264_BFF) : X264_PROGRESSIVE;
     int     b_orphaned_field = 0;
 
     opt->b_progress &= param->i_log_level < X264_LOG_DEBUG;
@@ -2092,7 +2093,7 @@ static int encode( x264_param_t *param, cli_opt_t *opt )
 
         if( opt->psfile || i_field_frame_encoding < 0)
         {
-#define STR_FIELD_ORDER ( 2 == i_field_frame_encoding ? "tff" : "bff" )
+#define STR_FIELD_ORDER ( X264_TFF == i_field_frame_encoding ? "tff" : "bff" )
             if ( opt->psfile )
                 i_field_frame_encoding = parse_psfile( opt, &pic, i_frame + opt->i_seek );
             if ( i_field_frame_encoding < 0)
@@ -2101,6 +2102,7 @@ static int encode( x264_param_t *param, cli_opt_t *opt )
                 FAIL_IF_ERROR2( param->b_interlaced, "no picture structure specified for frame %d in interlace mode.\n",
                                 i_frame + opt->i_seek );
                 pic.i_pic_struct = PIC_STRUCT_PROGRESSIVE;
+                pic.i_frame_field_order = X264_PROGRESSIVE;
             }
 
             if ( i_field_frame_encoding == 0 && i_active_field_order )
@@ -2108,25 +2110,11 @@ static int encode( x264_param_t *param, cli_opt_t *opt )
                 FAIL_IF_ERROR2( b_orphaned_field, "Switching to progressive at frame %d with an orphaned field.\n",
                                 i_frame + opt->i_seek );
 
-                x264_param_t *new_param = x264_malloc( sizeof( x264_param_t ) );
-                memcpy( new_param, param, sizeof( x264_param_t ) );
-                new_param->b_fake_interlaced = 1;
-                i_active_field_order = 0;
-
-                pic.param = new_param;
-                pic.param->param_free = x264_free;
+                i_active_field_order = X264_PROGRESSIVE;
             }
             else if ( i_field_frame_encoding != i_active_field_order && param->b_interlaced )
             {
-                x264_param_t *new_param = x264_malloc( sizeof(x264_param_t) );
-                memcpy( new_param, param, sizeof(x264_param_t) );
-
-                new_param->b_tff = 2 == i_field_frame_encoding;
-                new_param->b_fake_interlaced = 0;
-                i_active_field_order = 1 + new_param->b_tff;
-
-                pic.param = new_param;
-                pic.param->param_free = x264_free;
+                i_active_field_order = i_field_frame_encoding;
             }
             else
             {
@@ -2148,6 +2136,7 @@ static int encode( x264_param_t *param, cli_opt_t *opt )
         else if( opt->i_pulldown && !param->b_vfr_input )
         {
             pic.i_pic_struct = pulldown->pattern[ i_frame % pulldown->mod ];
+            pic.i_frame_field_order = X264_PROGRESSIVE;
             pic.i_pts = (int64_t)( pulldown_pts + 0.5 );
             pulldown_pts += pulldown_frame_duration[pic.i_pic_struct];
         }

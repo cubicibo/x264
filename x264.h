@@ -45,7 +45,7 @@ extern "C" {
 
 #include "x264_config.h"
 
-#define X264_BUILD 165
+#define X264_BUILD 166
 
 #ifdef _WIN32
 #   define X264_DLL_IMPORT __declspec(dllimport)
@@ -766,6 +766,15 @@ enum pic_struct_e
     PIC_STRUCT_TRIPLE            = 9, // triple frame
 };
 
+enum x264_frame_field_order_e
+{
+    X264_CODING_TYPE_AUTO = -1,
+    X264_PROGRESSIVE = 0,
+    X264_BFF = 1,
+    X264_TFF = 2,
+};
+
+
 typedef struct x264_hrd_t
 {
     double cpb_initial_arrival_time;
@@ -876,6 +885,8 @@ typedef struct x264_picture_t
      *     use pic_struct_e for pic_struct inputs
      * Out: pic_struct element associated with frame */
     int     i_pic_struct;
+    /* In: frame or field order (coding type). -1 by default (auto guess given config). */
+    int     i_frame_field_order;
     /* Out: whether this frame is a keyframe.  Important when using modes that result in
      * SEI recovery points being used instead of IDR frames. */
     int     b_keyframe;

@@ -2704,9 +2704,9 @@ static inline void slice_init( x264_t *h, int i_nal_type, int i_global_qp )
     if( h->sps->i_poc_type == 0 )
     {
         h->sh.i_poc = h->fdec->i_poc;
-        if( PARAM_INTERLACED && !h->param.b_fake_interlaced )
+        if( PARAM_INTERLACED && h->fenc->i_frame_field_order > 0)
         {
-            h->sh.i_delta_poc_bottom = h->param.b_tff ? 1 : -1;
+            h->sh.i_delta_poc_bottom = h->fenc->i_frame_field_order == X264_TFF ? 1 : -1;
             h->sh.i_poc += h->sh.i_delta_poc_bottom == -1;
         }
         else
@@ -3467,6 +3467,28 @@ int     x264_encoder_encode( x264_t *h,
             }
             else
                 fenc->i_pic_struct = PIC_STRUCT_PROGRESSIVE;
+        }
+
+        const int ps = fenc->i_pic_struct;
+        int target_ffo;
+        if( !PARAM_INTERLACED || ((1u << (ps - 1)) & 0x181) )
+            target_ffo = X264_PROGRESSIVE;
+        else if( ps == PIC_STRUCT_TOP_BOTTOM || ps == PIC_STRUCT_TOP_BOTTOM_TOP )
+            target_ffo = X264_TFF;
+        else if( ps == PIC_STRUCT_BOTTOM_TOP || ps == PIC_STRUCT_BOTTOM_TOP_BOTTOM )
+            target_ffo = X264_BFF;
+        else
+            target_ffo = (fenc->param ? fenc->param->b_tff : h->param.b_tff) ? X264_TFF : X264_BFF;
+
+        if( fenc->i_frame_field_order < 0 || fenc->i_frame_field_order > X264_TFF )
+            fenc->i_frame_field_order = target_ffo;
+        else if( fenc->i_frame_field_order != target_ffo &&
+                 (fenc->i_frame_field_order != X264_PROGRESSIVE || !PARAM_INTERLACED) )
+        {
+            /* delta_poc = 0 on TB/BT/TBT/BTB is legal (soft telecine), as well as +/- 1. 0/7/8 must be 0 */
+            x264_log( h, X264_LOG_WARNING, "frame %d: field order %d conflicts with pic_struct %d (Table D-1), using %d\n",
+                      fenc->i_frame, fenc->i_frame_field_order, ps, target_ffo );
+            fenc->i_frame_field_order = target_ffo;
         }
 
         if( h->param.rc.b_mb_tree && h->param.rc.b_stat_read )
