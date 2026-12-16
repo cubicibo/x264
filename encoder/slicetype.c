@@ -32,6 +32,18 @@
 // Indexed by pic_struct values
 static const uint8_t delta_tfi_divisor[10] = { 0, 2, 1, 1, 2, 2, 3, 3, 4, 6 };
 
+/* Keyint is specified in ticks (frame periods of the timebase, i.e. --fps with psfile/pulldown).
+ * GOPs are measured in fields, like H.264 timing (delta_tfi_divisor), using each frame's exact
+ * display position i_field_cnt rather than (rounded) pts. */
+#define KEYINT_FIELDS(k) (2 * (int64_t)(k))
+
+/* A frame must start a new GOP if keeping it in the current one would make the GOP
+ * display for longer than keyint. For CFR progressive this is upstream's dist >= keyint. */
+static inline int keyint_exceeded( x264_t *h, x264_frame_t *frm, int64_t last_keyframe_fields )
+{
+    return frm->i_field_cnt - last_keyframe_fields + frm->i_duration > KEYINT_FIELDS( h->param.i_keyint_max );
+}
+
 static int slicetype_frame_cost( x264_t *h, x264_mb_analysis_t *a,
                                  x264_frame_t **frames, int p0, int p1, int b );
 
@@ -1394,7 +1406,9 @@ static int scenecut_internal( x264_t *h, x264_mb_analysis_t *a, x264_frame_t **f
     int icost = frame->i_cost_est[0][0];
     int pcost = frame->i_cost_est[p1-p0][0];
     float f_bias;
-    int i_gop_dur = frame->i_pts - h->lookahead->i_last_keyframe_pts;
+    int64_t i_gop_fields = frame->i_field_cnt - h->lookahead->i_last_keyframe_fields;
+    int64_t i_kmin_fields = KEYINT_FIELDS( h->param.i_keyint_min );
+    int64_t i_kmax_fields = KEYINT_FIELDS( h->param.i_keyint_max );
     float f_thresh_max = h->param.i_scenecut_threshold / 100.0;
     /* magic numbers pulled out of thin air */
     float f_thresh_min = f_thresh_max * 0.25;
@@ -1402,16 +1416,16 @@ static int scenecut_internal( x264_t *h, x264_mb_analysis_t *a, x264_frame_t **f
 
     if( h->param.i_keyint_min == h->param.i_keyint_max )
         f_thresh_min = f_thresh_max;
-    if( i_gop_dur <= h->param.i_keyint_min / 4 || h->param.b_intra_refresh )
+    if( i_gop_fields <= i_kmin_fields / 4 || h->param.b_intra_refresh )
         f_bias = f_thresh_min / 4;
-    else if( i_gop_dur <= h->param.i_keyint_min )
-        f_bias = f_thresh_min * i_gop_dur / h->param.i_keyint_min;
+    else if( i_gop_fields <= i_kmin_fields )
+        f_bias = f_thresh_min * i_gop_fields / i_kmin_fields;
     else
     {
         f_bias = f_thresh_min
                  + ( f_thresh_max - f_thresh_min )
-                 * ( i_gop_dur - h->param.i_keyint_min )
-                 / ( h->param.i_keyint_max - h->param.i_keyint_min );
+                 * ( i_gop_fields - i_kmin_fields )
+                 / ( i_kmax_fields - i_kmin_fields );
     }
 
     res = pcost >= (1.0 - f_bias) * icost;
@@ -1419,10 +1433,10 @@ static int scenecut_internal( x264_t *h, x264_mb_analysis_t *a, x264_frame_t **f
     {
         int imb = frame->i_intra_mbs[p1-p0];
         int pmb = NUM_MBS - imb;
-        x264_log( h, X264_LOG_DEBUG, "scene cut at %d Icost:%d Pcost:%d ratio:%.4f bias:%.4f gop:%d (imb:%d pmb:%d)\n",
+        x264_log( h, X264_LOG_DEBUG, "scene cut at %d Icost:%d Pcost:%d ratio:%.4f bias:%.4f gop:%.1f (imb:%d pmb:%d)\n",
                   frame->i_frame,
                   icost, pcost, 1. - (double)pcost / icost,
-                  f_bias, i_gop_dur, imb, pmb );
+                  f_bias, i_gop_fields / 2.0, imb, pmb );
     }
     return res;
 }
@@ -1474,7 +1488,7 @@ void x264_slicetype_analyse( x264_t *h, int intra_minigop )
 {
     x264_mb_analysis_t a;
     x264_frame_t *frames[X264_LOOKAHEAD_MAX+3] = { NULL, };
-    int num_frames, orig_num_frames, keyint_time_limit, framecnt;
+    int num_frames, orig_num_frames, framecnt;
     int i_max_search = X264_MIN( h->lookahead->next.i_size, X264_LOOKAHEAD_MAX );
     int b_vbv_lookahead = h->param.rc.i_vbv_buffer_size && h->param.rc.i_lookahead;
     /* For determinism we should limit the search to the number of frames lookahead has for sure
@@ -1490,18 +1504,19 @@ void x264_slicetype_analyse( x264_t *h, int intra_minigop )
     if( !h->lookahead->last_nonb )
         return;
     frames[0] = h->lookahead->last_nonb;
-    keyint_time_limit = h->param.i_keyint_max - frames[0]->i_pts + h->lookahead->i_last_keyframe_pts - X264_MAX( (frames[0]->i_duration >> 1), 1);
-    keyint_time_limit <<= 1; /* count pair of fields */
-
-    int ahead_duration = 0, max_framecnt_keyint = 0;
     for( framecnt = 0; framecnt < i_max_search; framecnt++ )
-    {
         frames[framecnt+1] = h->lookahead->next.list[framecnt];
-        ahead_duration += frames[framecnt+1]->i_duration;
 
-        if (ahead_duration < keyint_time_limit)
-            max_framecnt_keyint = framecnt+1;
-    }
+    /* Frames that fit in the current GOP (upstream: keyint_limit). */
+    int keyint_framecnt = 0;
+    while( keyint_framecnt < framecnt &&
+           !keyint_exceeded( h, frames[keyint_framecnt+1], h->lookahead->i_last_keyframe_fields ) )
+        keyint_framecnt++;
+    /* Frames within keyint of frames[0], to bound MB-tree (upstream: X264_MIN( num_frames, i_keyint_max )). */
+    int mbtree_framecnt = 0;
+    while( mbtree_framecnt < framecnt &&
+           frames[mbtree_framecnt+1]->i_field_cnt - frames[0]->i_field_cnt <= KEYINT_FIELDS( h->param.i_keyint_max ) )
+        mbtree_framecnt++;
 
     lowres_context_init( h, &a );
 
@@ -1512,7 +1527,7 @@ void x264_slicetype_analyse( x264_t *h, int intra_minigop )
         return;
     }
 
-    orig_num_frames = num_frames = h->param.b_intra_refresh ? framecnt : X264_MIN( framecnt, max_framecnt_keyint );
+    orig_num_frames = num_frames = h->param.b_intra_refresh ? framecnt : X264_MIN( framecnt, keyint_framecnt );
     /* This is important psy-wise: if we have a non-scenecut keyframe,
      * there will be significant visual artifacts if the frames just before
      * go down in quality due to being referenced less, despite it being
@@ -1683,47 +1698,46 @@ void x264_slicetype_analyse( x264_t *h, int intra_minigop )
     /* Perform the actual macroblock tree analysis.
      * Don't go farther than the maximum keyframe interval; this helps in short GOPs. */
     if( h->param.rc.b_mb_tree )
-        macroblock_tree( h, &a, frames, X264_MIN(num_frames, max_framecnt_keyint), keyframe );
+        macroblock_tree( h, &a, frames, X264_MIN(num_frames, mbtree_framecnt), keyframe );
 
     /* Enforce keyframe limit. */
     if( !h->param.b_intra_refresh )
     {
-        int last_keyframe_pts = h->lookahead->i_last_keyframe_pts;
+        int64_t last_keyframe_fields = h->lookahead->i_last_keyframe_fields;
         int last_possible = 0;
         for( int j = 1; j <= num_frames; j++ )
         {
             x264_frame_t *frm = frames[j];
-            int keyframe_dist_pts = frm->i_pts - last_keyframe_pts;
 
             if( IS_X264_TYPE_AUTO_OR_I( frm->i_forced_type ) )
             {
                 if( h->param.b_open_gop || !IS_X264_TYPE_B( frames[j-1]->i_forced_type ) )
                     last_possible = j;
             }
-            if( keyframe_dist_pts >= h->param.i_keyint_max )
+            if( keyint_exceeded( h, frm, last_keyframe_fields ) )
             {
                 if( last_possible != 0 && last_possible != j )
                 {
                     j = last_possible;
                     frm = frames[j];
-                    keyframe_dist_pts = frm->i_pts - last_keyframe_pts;
                 }
                 last_possible = 0;
                 if( frm->i_type != X264_TYPE_IDR )
                     frm->i_type = h->param.b_open_gop ? X264_TYPE_I : X264_TYPE_IDR;
             }
-            if( frm->i_type == X264_TYPE_I && keyframe_dist_pts >= h->param.i_keyint_min )
+            if( frm->i_type == X264_TYPE_I &&
+                frm->i_field_cnt - last_keyframe_fields >= KEYINT_FIELDS( h->param.i_keyint_min ) )
             {
                 if( h->param.b_open_gop )
                 {
-                    last_keyframe_pts = frm->i_pts;
+                    last_keyframe_fields = frm->i_field_cnt;
                     if( h->param.b_bluray_compat )
                     {
                         // Use bluray order
                         int bframes = 0;
                         while( bframes < j-1 && IS_X264_TYPE_B( frames[j-1-bframes]->i_type ) )
                             bframes++;
-                        last_keyframe_pts -= (frames[j-1]->i_pts - frames[j-1-bframes]->i_pts);
+                        last_keyframe_fields = frames[j-bframes]->i_field_cnt; // first leading B
                     }
                 }
                 else if( frm->i_forced_type != X264_TYPE_I )
@@ -1731,7 +1745,7 @@ void x264_slicetype_analyse( x264_t *h, int intra_minigop )
             }
             if( frm->i_type == X264_TYPE_IDR )
             {
-                last_keyframe_pts = frm->i_pts;
+                last_keyframe_fields = frm->i_field_cnt;
                 if( j > 1 && IS_X264_TYPE_B( frames[j-1]->i_type ) )
                     frames[j-1]->i_type = X264_TYPE_P;
             }
@@ -1836,7 +1850,7 @@ void x264_slicetype_decide( x264_t *h )
             frm->i_type = h->param.b_open_gop ? X264_TYPE_I : X264_TYPE_IDR;
 
         /* Limit GOP size */
-        if( (!h->param.b_intra_refresh || frm->i_frame == 0) && frm->i_pts - h->lookahead->i_last_keyframe_pts >= h->param.i_keyint_max )
+        if( (!h->param.b_intra_refresh || frm->i_frame == 0) && keyint_exceeded( h, frm, h->lookahead->i_last_keyframe_fields ) )
         {
             if( frm->i_type == X264_TYPE_AUTO || frm->i_type == X264_TYPE_I )
                 frm->i_type = h->param.b_open_gop && h->lookahead->i_last_keyframe >= 0 ? X264_TYPE_I : X264_TYPE_IDR;
@@ -1849,16 +1863,17 @@ void x264_slicetype_decide( x264_t *h )
                 frm->i_type = h->param.b_open_gop && h->lookahead->i_last_keyframe >= 0 ? X264_TYPE_I : X264_TYPE_IDR;
             }
         }
-        if( frm->i_type == X264_TYPE_I && frm->i_pts - h->lookahead->i_last_keyframe_pts >= h->param.i_keyint_min )
+        if( frm->i_type == X264_TYPE_I &&
+            frm->i_field_cnt - h->lookahead->i_last_keyframe_fields >= KEYINT_FIELDS( h->param.i_keyint_min ) )
         {
             if( h->param.b_open_gop )
             {
                 h->lookahead->i_last_keyframe = frm->i_frame; // Use display order
-                h->lookahead->i_last_keyframe_pts = frm->i_pts;
-
-                if( h->param.b_bluray_compat ) {
+                h->lookahead->i_last_keyframe_fields = frm->i_field_cnt;
+                if( h->param.b_bluray_compat )
+                {
                     h->lookahead->i_last_keyframe -= bframes; // Use bluray order
-                    h->lookahead->i_last_keyframe_pts -= (frm->i_pts - h->lookahead->next.list[0]->i_pts);
+                    h->lookahead->i_last_keyframe_fields = h->lookahead->next.list[0]->i_field_cnt; // first leading B
                 }
                 frm->b_keyframe = 1;
             }
@@ -1869,7 +1884,7 @@ void x264_slicetype_decide( x264_t *h )
         {
             /* Close GOP */
             h->lookahead->i_last_keyframe = frm->i_frame;
-            h->lookahead->i_last_keyframe_pts = frm->i_pts;
+            h->lookahead->i_last_keyframe_fields = frm->i_field_cnt;
             frm->b_keyframe = 1;
             if( bframes > 0 )
             {

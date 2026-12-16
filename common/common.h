@@ -220,7 +220,7 @@ typedef struct x264_lookahead_t
     uint8_t                       b_thread_active;
     uint8_t                       b_analyse_keyframe;
     int                           i_last_keyframe;
-    int64_t                       i_last_keyframe_pts;
+    int64_t                       i_last_keyframe_fields; /* display position (i_field_cnt) of the last keyframe */
     int                           i_slicetype_length;
     x264_frame_t                  *last_nonb;
     x264_pthread_t                thread_handle;
