@@ -265,7 +265,10 @@ static NOINLINE uint32_t ac_energy_mb( x264_t *h, int mb_x, int mb_y, x264_frame
      * sure no reordering goes on. */
     uint32_t var;
     x264_prefetch_fenc( h, frame, mb_x, mb_y );
-    if( h->mb.b_adaptive_mbaff )
+    /* Progressive pictures are coded with frame MB pairs only (see encoder.c), so
+     * measure frame energy for them. Pixel sum/ssd don't depend on the field split. */
+    int b_field = PARAM_INTERLACED && !(h->mb.b_adaptive_mbaff && frame->i_frame_field_order == X264_PROGRESSIVE);
+    if( h->mb.b_adaptive_mbaff && frame->i_frame_field_order != X264_PROGRESSIVE )
     {
         /* We don't know the super-MB mode we're going to pick yet, so
          * simply try both and pick the lower of the two. */
@@ -288,14 +291,14 @@ static NOINLINE uint32_t ac_energy_mb( x264_t *h, int mb_x, int mb_y, x264_frame
     }
     else
     {
-        var  = ac_energy_plane( h, mb_x, mb_y, frame, 0, 0, PARAM_INTERLACED, 1 );
+        var  = ac_energy_plane( h, mb_x, mb_y, frame, 0, 0, b_field, 1 );
         if( CHROMA444 )
         {
-            var += ac_energy_plane( h, mb_x, mb_y, frame, 1, 0, PARAM_INTERLACED, 1 );
-            var += ac_energy_plane( h, mb_x, mb_y, frame, 2, 0, PARAM_INTERLACED, 1 );
+            var += ac_energy_plane( h, mb_x, mb_y, frame, 1, 0, b_field, 1 );
+            var += ac_energy_plane( h, mb_x, mb_y, frame, 2, 0, b_field, 1 );
         }
         else if( CHROMA_FORMAT )
-            var += ac_energy_plane( h, mb_x, mb_y, frame, 1, 1, PARAM_INTERLACED, 1 );
+            var += ac_energy_plane( h, mb_x, mb_y, frame, 1, 1, b_field, 1 );
     }
     x264_emms();
     return var;
